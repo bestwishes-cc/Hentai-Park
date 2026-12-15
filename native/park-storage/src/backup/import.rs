@@ -19,6 +19,13 @@ use url::Url;
 pub struct DecodedBackup(Value);
 
 impl DecodedBackup {
+    /// 在取得恢复锁之前完成身份认证，错误密码不会触碰书库或会话。
+    pub fn open(path: &Path, password: Option<&str>, cancelled: impl Fn() -> bool) -> Result<Self> {
+        if cancelled() { return Err(Error::Cancelled); }
+        let stream = super::envelope::open(path, password, &cancelled)?;
+        Self::read(stream, cancelled)
+    }
+
     /// Archive decoding uses no library state. Open the recovery gate only for planning and apply.
     pub fn read(stream: impl Read, cancelled: impl Fn() -> bool) -> Result<Self> {
         use super::cancel_read::CancelRead;
@@ -31,9 +38,22 @@ impl DecodedBackup {
         if cancelled() {
             return Err(Error::Cancelled);
         }
-        let data: Value = parsed?;
+        let mut data: Value = parsed?;
         if data["format"] != "parkbak" || data["version"].as_i64() != Some(1) {
             return Err(Error::Invalid);
+        }
+        // Older Windows v1 archives labelled locally imported scripts as URL
+        // sources with an empty address. Preserve their settings and ordering
+        // without advertising an install/update URL to any consumer.
+        if let Some(rows) = data.pointer_mut("/sources/sources").and_then(Value::as_array_mut) {
+            for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                if row.get("origin").and_then(Value::as_str) == Some("url")
+                    && row.get("url").and_then(Value::as_str) == Some("")
+                {
+                    row.remove("origin");
+                    row.remove("url");
+                }
+            }
         }
         Ok(Self(data))
     }

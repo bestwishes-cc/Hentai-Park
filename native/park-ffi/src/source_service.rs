@@ -80,6 +80,12 @@ pub enum SourceFailure {
     Timeout,
     #[error("parse")]
     Parse,
+    #[error("dns")]
+    Dns,
+    #[error("limit")]
+    Limit,
+    #[error("access_denied")]
+    AccessDenied,
 }
 type Result<T> = std::result::Result<T, SourceFailure>;
 
@@ -144,8 +150,10 @@ impl From<park_media::Error> for SourceFailure {
         match error {
             park_media::Error::Cancelled => Self::Cancelled,
             park_media::Error::FirewallBlocked => Self::FirewallBlocked,
+            park_media::Error::AccessDenied => Self::AccessDenied,
             park_media::Error::ConfirmationRequired => Self::ConfirmationRequired,
             park_media::Error::Storage => Self::Storage,
+            park_media::Error::Limit => Self::Limit,
             _ => Self::Unavailable,
         }
     }
@@ -159,7 +167,9 @@ impl From<park_runtime::Error> for SourceFailure {
             park_runtime::Error::Connection => Self::Connection,
             park_runtime::Error::ReceiveTimeout => Self::ReceiveTimeout,
             park_runtime::Error::Timeout => Self::Timeout,
-            park_runtime::Error::Network | park_runtime::Error::Dns => Self::Network,
+            park_runtime::Error::Network => Self::Network,
+            park_runtime::Error::Dns => Self::Dns,
+            park_runtime::Error::Limit => Self::Limit,
             park_runtime::Error::Config => Self::Configuration,
             park_runtime::Error::Script => Self::Parse,
             _ => Self::Unavailable,
@@ -170,6 +180,7 @@ impl From<park_runtime::Error> for SourceFailure {
 pub struct SourceService {
     catalog: Arc<SourceCatalog>,
     routes: Arc<RouteHost>,
+    translations: std::sync::Mutex<translation::TranslationState>,
 }
 
 #[uniffi::export(callback_interface)]
@@ -230,6 +241,40 @@ impl SourceService {
 struct BrowserMediaBridge {
     browser: Arc<dyn park_runtime::BrowserTransport>,
     sessions: Arc<Sessions>,
+}
+
+fn check_browser_resource(
+    status: u16,
+    headers: &serde_json::Value,
+    bytes: &[u8],
+) -> std::result::Result<(), park_net::Error> {
+    use std::sync::LazyLock;
+    static CHALLENGE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']|<title[^>]*>\s*(?:Just a moment(?:\.{3}|…)?\s*</title>|Attention Required!?\s*\|\s*Cloudflare\b)"#).unwrap()
+    });
+    if headers["cf-mitigated"] == "challenge" {
+        return Err(park_net::Error::ConfirmationRequired);
+    }
+    let prefix = &bytes[..bytes.len().min(65536)];
+    let declared_html = headers["content-type"].as_str().is_some_and(|value| {
+        value.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("text/html")
+    });
+    let start = prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(prefix).trim_ascii_start();
+    if !start.starts_with(b"<") {
+        return Ok(());
+    }
+    if !declared_html && ![b"<!doctype html".as_slice(), b"<html", b"<title", b"<head"]
+        .iter().any(|tag| start.get(..tag.len()).is_some_and(|s| s.eq_ignore_ascii_case(tag)))
+    {
+        return Ok(());
+    }
+    if CHALLENGE.is_match(&String::from_utf8_lossy(prefix)) {
+        return Err(park_net::Error::ConfirmationRequired);
+    }
+    if (200..300).contains(&status) {
+        return Err(park_net::Error::Blocked);
+    }
+    Ok(())
 }
 
 impl BrowserMediaBridge {
@@ -326,6 +371,7 @@ impl BrowserMediaBridge {
         if body.len() > limit {
             return Err(park_net::Error::Limit);
         }
+        check_browser_resource(status, &response["headers"], &body)?;
         Ok(park_media::BrowserResponse {
             status,
             url: final_url,
@@ -479,6 +525,7 @@ fn open_source_service(
     Ok(Arc::new(SourceService {
         catalog: Arc::new(catalog),
         routes,
+        translations: Default::default(),
     }))
 }
 
@@ -521,9 +568,10 @@ impl SourceService {
     ) -> Result<Arc<VideoLines>> {
         let budget = Invocation::child(Duration::from_secs(45), &request.cancelled);
         let args = [work.as_str().into(), chapter.as_str().into()];
+        let trace = Arc::new(park_net::ReadScope::observe_single_get());
         let (manifest, result, digest) = self
             .catalog
-            .invoke_identified(&source, "videos", &args, budget.clone(), None)?;
+            .invoke_identified(&source, "videos", &args, budget.clone().with_read_scope(trace.clone()), None)?;
         let code = result["error"]["code"].as_str();
         let live = manifest["type"] == "video" && manifest["category"] == "live";
         if manifest["capabilities"]["webVideo"] == true
@@ -545,7 +593,21 @@ impl SourceService {
             }));
         }
         let lines = self.playback_value(&source, &manifest, &digest, result, &request)?;
-        self.routes.lines(source, &manifest, &lines, live, Some((work, chapter)), &request)
+        let refresh = || -> Result<VideoSource> {
+            budget.check()?;
+            let scope = [&manifest["network"]["origin"], &manifest["homepage"]]
+                .into_iter()
+                .filter_map(|raw| manual_read::confirmation_page(&manifest, raw))
+                .find_map(|page| trace.replay(&page))
+                .ok_or(SourceFailure::Unavailable)?;
+            let (_, output) = self.catalog.invoke_installed(
+                &source, "videos", &args, budget.clone().with_read_scope(Arc::new(scope)), Some(&digest),
+            )?;
+            let updated = self.playback_value(&source, &manifest, &digest, output, &request)?;
+            let rows = updated.as_array().filter(|rows| rows.len() == 1).ok_or(SourceFailure::Unavailable)?;
+            Ok(VideoSource::from_plugin(&manifest, &rows[0])?)
+        };
+        self.routes.lines(source.clone(), &manifest, &lines, live, Some((work, chapter)), &request, Some(&refresh))
     }
 }
 
@@ -641,37 +703,52 @@ impl RouteHost {
     }
 
     fn lines(self: &Arc<Self>, source: String, manifest: &serde_json::Value,
-             response: &serde_json::Value, live: bool, episode: Option<(String, String)>, request: &Request) -> Result<Arc<VideoLines>> {
+             response: &serde_json::Value, live: bool, episode: Option<(String, String)>, request: &Request,
+             refresh: Option<&dyn Fn() -> Result<VideoSource>>) -> Result<Arc<VideoLines>> {
         let values = response
             .as_array()
             .ok_or(SourceFailure::Unavailable)?;
         let mut grant = Vec::new();
+        let mut denied = false;
         for entry in values {
             let line = VideoSource::from_plugin(manifest, entry)
                 .map_err(|_| SourceFailure::Unsupported)?;
             if line.hls {
-                let session = self
-                    .sessions
-                    .partition(&source, Purpose::Media)
-                    .map_err(|_| SourceFailure::Storage)?;
-                let hls =
-                    park_media::hls::HlsClient::new_with_browser(
-                        self.transport.clone(),
-                        session,
-                        line,
-                        source.clone(),
-                        self.browser.clone(),
-                    )?;
-                grant.extend(
-                    self.runtime
-                        .block_on(hls.variants(live, &request.cancelled))?,
-                );
+                let client = |line| -> Result<_> {
+                    let session = self.sessions.partition(&source, Purpose::Media)
+                        .map_err(|_| SourceFailure::Storage)?;
+                    Ok(park_media::hls::HlsClient::new_with_browser(
+                        self.transport.clone(), session, line, source.clone(), self.browser.clone(),
+                    )?)
+                };
+                let hls = client(line)?;
+                let variants = self.runtime.block_on(hls.variants(live, &request.cancelled));
+                // 单线路点播的首次原生清单失效时，只允许一次受限的只读重取。
+                if matches!(variants, Err(park_media::Error::Unavailable))
+                    && !live && values.len() == 1 && hls.missing_first_playlist()
+                {
+                    let updated = refresh.ok_or(SourceFailure::Unavailable)?()?;
+                    if !hls.accepts_refresh(&updated) { return Err(SourceFailure::Unavailable); }
+                    grant.extend(self.runtime.block_on(client(updated)?.variants(false, &request.cancelled))?);
+                } else {
+                    // A missing mirror must not discard working variants from another line.
+                    // Keep checking independent mirrors, but preserve a 403 if none can play.
+                    match variants {
+                        Err(park_media::Error::Unavailable) if values.len() > 1 => continue,
+                        Err(park_media::Error::AccessDenied) if values.len() > 1 => {
+                            denied = true;
+                            continue;
+                        }
+                        other => grant.extend(other?),
+                    }
+                }
             } else {
                 grant.push(line);
             }
         }
         if grant.is_empty() {
-            return Err(SourceFailure::Unsupported);
+            if denied { return Err(SourceFailure::AccessDenied); }
+            return Err(if values.is_empty() { SourceFailure::Unsupported } else { SourceFailure::Unavailable });
         }
         Ok(Arc::new(VideoLines {
             live,
@@ -772,8 +849,33 @@ mod tests {
         let structured = json!({"ok":false,"error":{"code":"BLOCKED","status":403,
             "diagnostics":{"reason":"FIREWALL_BLOCKED"}}});
         assert!(matches!(downloads::checked(structured), Err(SourceFailure::FirewallBlocked)));
+        assert!(matches!(downloads::checked(json!({"ok":false,"error":{"code":"BLOCKED","status":403}})),
+            Err(SourceFailure::AccessDenied)));
+        assert!(matches!(downloads::checked(json!({"ok":false,"error":{"code":"HTTP","status":403}})),
+            Err(SourceFailure::AccessDenied)));
+        assert!(matches!(downloads::checked(json!({"ok":false,"error":{"code":"NETWORK",
+            "diagnostics":{"reason":"DNS"}}})), Err(SourceFailure::Dns)));
+        assert!(matches!(downloads::checked(json!({"ok":false,"error":{"code":"LIMIT"}})),
+            Err(SourceFailure::Limit)));
+        assert!(matches!(SourceFailure::from(park_runtime::Error::Limit), SourceFailure::Limit));
+        assert!(matches!(SourceFailure::from(park_media::Error::Limit), SourceFailure::Limit));
         assert!(matches!(downloads::checked(json!({"ok":false,"error":{"code":"TIMEOUT"}})),
             Err(SourceFailure::Timeout)));
+    }
+
+    #[test]
+    fn browser_resource_html_never_becomes_media_bytes() {
+        use serde_json::Value;
+        let headers = json!({"content-type":"text/html; charset=utf-8"});
+        assert!(matches!(check_browser_resource(200, &headers, b"<html>error</html>"),
+            Err(park_net::Error::Blocked)));
+        assert!(matches!(check_browser_resource(200, &Value::Null, b"<html><title>Just a moment...</title>"),
+            Err(park_net::Error::ConfirmationRequired)));
+        assert!(matches!(check_browser_resource(403, &headers, b"<form id='challenge-form'>"),
+            Err(park_net::Error::ConfirmationRequired)));
+        assert!(check_browser_resource(200, &Value::Null, b"#EXTM3U\n").is_ok());
+        assert!(check_browser_resource(200, &headers, b"#EXTM3U\n").is_ok());
+        assert!(check_browser_resource(200, &Value::Null, b"\x47\x00<title>Just a moment...</title>").is_ok());
     }
 
     #[test]
