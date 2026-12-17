@@ -90,7 +90,9 @@ internal suspend fun translate(context: Context, proxy: String, original: String
             buildString {
                 var start = 0
                 while (start < original.length) {
-                    var end = (start + 1000).coerceAtMost(original.length)
+                    // A CJK code unit may take nine bytes once URL-encoded. Keep
+                    // the GET line below 8 KiB even with punctuation-free prose.
+                    var end = (start + 800).coerceAtMost(original.length)
                     if (end < original.length) {
                         if (original[end].isLowSurrogate()) end--
                         val boundary = original.lastIndexOfAny(charArrayOf('\n',' ','。','！','？'), end - 1)
@@ -191,7 +193,7 @@ internal fun RemoteText(original: String, active: Boolean, prefs: ReaderPreferen
         catch (cancel: CancellationException) { throw cancel }
         catch (error: Exception) {
             if (!cardTitle) failed = true
-            else if (feedback.lastRound != round) {
+            else if (round > 0 && feedback.lastRound != round) {
                 feedback.lastRound = round
                 val message = if (error is uniffi.park_ffi.SourceFailure.Limit)
                     "内容翻译请求过于频繁或额度已用尽，请稍后重试" else "翻译失败，请重试"

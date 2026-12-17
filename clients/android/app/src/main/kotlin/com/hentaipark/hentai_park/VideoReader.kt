@@ -134,6 +134,16 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
     @Volatile private var closed = false
     private var activity: java.lang.ref.WeakReference<android.app.Activity>? = null
     private val reapRunnable = Runnable { reapIdle() }
+    // Requests that need a new WebView wait here instead of posting a retry
+    // callback every 50 ms while all profiles are busy.
+    private data class Admission(
+        val source: String,
+        val input: JSONObject,
+        val result: CompletableFuture<String>,
+        val deadline: java.util.concurrent.atomic.AtomicLong,
+    )
+    private val admission = ArrayDeque<Admission>()
+    private var drainingAdmission = false
 
     fun attach(owner: android.app.Activity) = handler.post {
         if (backgroundSince != 0L) {
@@ -162,6 +172,8 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
     private fun observeEntryChallenge(entry: Entry, url: String) {
         val generation = entry.generation
         if (entry.inFlight <= 0) return
+        if (entry.challengeGeneration == generation) return
+        entry.challengeGeneration = generation
         observeChallengeInput(entry.view, url) {
             !closed && entries[entry.key] === entry && entry.generation == generation && entry.inFlight > 0
         }
@@ -196,6 +208,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
         val documentStatuses: ConcurrentHashMap<String, Int> = ConcurrentHashMap(),
         var documentConsumed: Boolean = false,
         var documentDomains: org.json.JSONArray? = null,
+        var challengeGeneration: Long = -1,
         var inFlight: Int = 0,
         var lastUsedAt: Long = SystemClock.elapsedRealtime(),
         val waiting: MutableList<PageTask> = mutableListOf(),
@@ -204,8 +217,12 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
 
     fun clearSource(source: String) {
         handler.post {
+            val queued = admission.filter { it.source == source }
+            admission.removeAll { it.source == source }
+            queued.forEach { it.result.complete("{\"error\":\"CANCELLED\"}") }
             val victims = entries.entries.filter { it.value.source == source }.map { it.key }
             victims.forEach { key -> entries.remove(key)?.let(::destroyEntry) }
+            drainAdmission()
         }
     }
 
@@ -240,7 +257,9 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
         try {
             if (result.isDone) return result.get()
             if (closed) return "{\"error\":\"CANCELLED\"}"
-            val deadline = visibleTime() + 35_000L
+            // Wait for an actual WebView slot before spending the visible read
+            // budget. Lifecycle recovery shares it; the outer hard limit still applies.
+            val deadline = java.util.concurrent.atomic.AtomicLong(0L)
             val epoch = foregroundEpoch
             val mayRecover = input.optBoolean("foregroundRecovery") && !input.has("mediaSession")
             fun submit(retry: Boolean) {
@@ -264,9 +283,14 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 execute(source, input, attempt, deadline)
             }
             if (!handler.post { submit(false) }) return "{\"error\":\"NETWORK\"}"
-            val hardLimit = SystemClock.elapsedRealtime() + 45_000L
+            val hasAutoConfirmation = input.optJSONObject("confirmation")?.optJSONObject("auto") != null
+            val hardLimit = SystemClock.elapsedRealtime() + if (hasAutoConfirmation) 55_000L else 45_000L
             while (!result.isDone) {
-                val remaining = minOf(deadline - visibleTime(), hardLimit - SystemClock.elapsedRealtime())
+                val until = deadline.get()
+                val remaining = minOf(
+                    if (until == 0L) 250L else until - visibleTime(),
+                    hardLimit - SystemClock.elapsedRealtime()
+                )
                 if (remaining <= 0L) {
                     result.complete("{\"error\":\"TIMEOUT\"}")
                     break
@@ -282,7 +306,8 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
         } finally { if (id.isNotEmpty()) activeRequests.remove(id, result) }
     }
 
-    private fun execute(source: String, input: JSONObject, result: CompletableFuture<String>, deadline: Long) {
+    private fun execute(source: String, input: JSONObject, result: CompletableFuture<String>,
+                        deadline: java.util.concurrent.atomic.AtomicLong) {
         if (result.isDone) return
         if (closed) {
             result.complete("{\"error\":\"CANCELLED\"}")
@@ -312,7 +337,9 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
             val old = entries[baseKey]
             if (input.optBoolean("resetContext") && old != null) {
                 if (old.inFlight > 0 || old.seeding) {
-                    handler.postDelayed({ execute(source, input, result, deadline) }, 50)
+                    if (admission.none { it.result === result }) {
+                        admission.addLast(Admission(source, input, result, deadline))
+                    }
                     return
                 }
                 entries.remove(baseKey)
@@ -326,7 +353,9 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 }
                 evictExcess()
                 if (entries.size >= maxEntries) {
-                    handler.postDelayed({ execute(source, input, result, deadline) }, 50)
+                    if (admission.none { it.result === result }) {
+                        admission.addLast(Admission(source, input, result, deadline))
+                    }
                     return
                 }
                 create(entryKey, source, mediaSession).also { entries[entryKey] = it }
@@ -340,16 +369,24 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 entry.reads.remove(result)
                 entry.waiting.removeAll { it.result === result }
                 finishEntry(entry)
-                if (!wasFirst || entries[entryKey] !== entry) return@post
+                if (!wasFirst || entries[entryKey] !== entry) {
+                    drainAdmission()
+                    return@post
+                }
                 if (entry.loading) {
                     entry.loading = false
                     entry.ready = false
                     entry.view.stopLoading()
                 }
                 startNext(entry)
+                // finishEntry runs before the loading flag is cleared. Retry
+                // admission once the WebView is actually idle.
+                drainAdmission()
             } }
+            val hasAutoConfirmation = input.optJSONObject("confirmation")?.optJSONObject("auto") != null
             entry.reads[result] = {
-                startRead(entry, input, domains, blankDocument, result, deadline)
+                deadline.compareAndSet(0L, visibleTime() + if (hasAutoConfirmation) 45_000L else 35_000L)
+                startRead(entry, input, domains, blankDocument, result, deadline.get())
             }
             if (entry.reads.size == 1) startNext(entry)
         } catch (_: Exception) { result.complete("{\"error\":\"CONFIG\"}") }
@@ -388,10 +425,10 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                     {
                         when {
                             mediaSession == null -> readDocumentOrFetch(entry, input, domains, result,
-                                minOf(visibleTime() + 25_000L, deadline - 1_000L))
+                                minOf(visibleTime() + 25_000L, deadline - 2_000L), deadline)
                             entry.ready && entry.mediaReadyGeneration == entry.generation ->
-                                fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = false)
-                            else -> waitForMediaDocument(entry, input, domains, result)
+                                fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = false, requestDeadline = deadline)
+                            else -> waitForMediaDocument(entry, input, domains, result, deadline)
                         }
                     },
                     { err -> result.complete("{\"error\":\"$err\"}") },
@@ -524,16 +561,30 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
         entry.inFlight = (entry.inFlight - 1).coerceAtLeast(0)
         entry.lastUsedAt = SystemClock.elapsedRealtime()
         scheduleReap()
+        drainAdmission()
+    }
+
+    private fun drainAdmission() {
+        if (closed || drainingAdmission) return
+        drainingAdmission = true
+        try {
+            while (admission.isNotEmpty()) {
+                evictExcess()
+                if (entries.size >= maxEntries) break
+                val next = admission.removeFirst()
+                if (!next.result.isDone) execute(next.source, next.input, next.result, next.deadline)
+            }
+        } finally {
+            drainingAdmission = false
+        }
     }
 
     private fun evictExcess() {
-        val it = entries.entries.iterator()
-        while (entries.size >= maxEntries && it.hasNext()) {
-            val candidate = it.next().value
-            if (candidate.inFlight == 0 && !candidate.loading) {
-                it.remove()
-                destroyEntry(candidate)
-            }
+        if (entries.size < maxEntries) return
+        val candidate = entries.values.firstOrNull { it.inFlight == 0 && !it.loading }
+        if (candidate != null) {
+            entries.remove(candidate.key)
+            destroyEntry(candidate)
         }
     }
 
@@ -547,6 +598,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 destroyEntry(candidate)
             }
         }
+        drainAdmission()
         scheduleReap()
     }
 
@@ -743,6 +795,32 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 return true;
             });
         }
+        function embeddedTurnstile(doc, html, readySelector) {
+            if (!doc) return false;
+            const selector = 'iframe[src^="https://challenges.cloudflare.com/"], .cf-turnstile, input[name="cf-turnstile-response"]';
+            const hasMarker = /challenges\.cloudflare\.com\/turnstile|\bcf-turnstile\b|name\s*=\s*["']cf-turnstile-response["']/i.test(html) ||
+                !!doc.querySelector(selector);
+            if (!hasMarker) return false;
+            if (readySelector) {
+                try { if (doc.querySelector(readySelector)) return false; } catch (_) {}
+            }
+            const widgets = [...doc.querySelectorAll(selector)];
+            const view = doc.defaultView;
+            const anyVisible = widgets.length === 0 || widgets.some(el => {
+                if (el.tagName === 'INPUT' && el.type === 'hidden') return true;
+                if (el.closest('[hidden]') || el.style?.display === 'none') return false;
+                if (view && typeof view.getComputedStyle === 'function') {
+                    const style = view.getComputedStyle(el);
+                    if (style && (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0)) return false;
+                }
+                return true;
+            });
+            if (!anyVisible) return false;
+            const bodyText = (doc.body && (doc.body.innerText || doc.body.textContent) || '').replace(/\s+/g, ' ').trim();
+            const richMedia = doc.querySelectorAll('article, video, audio').length;
+            const links = doc.querySelectorAll('a[href]').length;
+            return bodyText.length < 1500 && richMedia === 0 && links < 25;
+        }
     """.trimIndent()
 
     private fun completeBlocked(input: JSONObject, result: CompletableFuture<String>) {
@@ -755,9 +833,12 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
             .put("headers", JSONObject()).put("bodyBase64", "").put("confirmationRequired", true).toString())
     }
 
-    private fun waitForMediaDocument(entry: Entry, input: JSONObject, domains: org.json.JSONArray, result: CompletableFuture<String>) {
+    private fun waitForMediaDocument(
+        entry: Entry, input: JSONObject, domains: org.json.JSONArray, result: CompletableFuture<String>,
+        requestDeadline: Long,
+    ) {
         val started = SystemClock.elapsedRealtime()
-        val deadline = visibleTime() + 25_000L
+        val deadline = minOf(visibleTime() + 25_000L, requestDeadline - 2_000L)
         var awaitingConfirmation = false
         var stableSince = 0L
         var stableGeneration = -1L
@@ -781,7 +862,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
               if (firewallBlocked(${entry.documentStatus}, html)) return 403;
               if (document.readyState !== 'complete' || !html.length) return false;
               if (verificationTitle(document.title, html) || document.querySelector('#challenge-form,#cf-challenge-running') ||
-                  /(?:window\.)?_cf_chl_opt\s*=/i.test(html)) return 'confirm';
+                  /(?:window\.)?_cf_chl_opt\s*=/i.test(html) || embeddedTurnstile(document, html, '')) return 'confirm';
               return true;
             })()""") { raw ->
                 if (closed || result.isDone) return@evaluateJavascript
@@ -808,7 +889,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                     if (SystemClock.elapsedRealtime() - stableSince >= 500) {
                         entry.mediaReadyGeneration = generation
                         RuntimeJournal.mediaDocument(true, SystemClock.elapsedRealtime() - started, entry.documentStatus)
-                        fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = false)
+                        fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = false, requestDeadline = requestDeadline)
                         return@evaluateJavascript
                     }
                 } else stableSince = 0
@@ -820,19 +901,20 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
 
     private fun readDocumentOrFetch(
         entry: Entry, input: JSONObject, domains: org.json.JSONArray, result: CompletableFuture<String>,
-        until: Long, stableGeneration: Long = -1L,
+        until: Long, requestDeadline: Long, stableGeneration: Long = -1L, turnstileSince: Long = 0L,
     ) {
         if (closed || result.isDone || entries[entry.key] !== entry) return
-        fun pending(stable: Long = -1L) {
+        fun pending(stable: Long = -1L, turnstileAt: Long = turnstileSince) {
             if (visibleTime() >= until) {
                 result.complete(JSONObject().put("error", "RECEIVE_TIMEOUT").toString())
                 return
             }
-            handler.postDelayed({ readDocumentOrFetch(entry, input, domains, result, until, stable) },
+            handler.postDelayed({ readDocumentOrFetch(entry, input, domains, result, until, requestDeadline, stable, turnstileAt) },
                 if (stable < 0) 250L else 500L)
         }
         if (entry.refreshing || backgroundSince != 0L) { pending(); return }
-        fun fallback() = fetch(entry, input, domains, result, input.optBoolean("allowConfirmation", true), input.optBoolean("allowChallenge", true))
+        fun fallback() = fetch(entry, input, domains, result, input.optBoolean("allowConfirmation", true),
+            input.optBoolean("allowChallenge", true), requestDeadline = requestDeadline)
         if (!canReadDocument(input) || entry.documentConsumed || entry.documentRequest != input.optString("url") || !entry.ready) {
             fallback(); return
         }
@@ -853,8 +935,10 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
             const gate = ${JSONObject.quote(gate)};
             try {
                 const ready = ${JSONObject.quote(readySelector)};
+                const hasReady = !!(ready && document.querySelector(ready));
+                if (!hasReady && embeddedTurnstile(document, html, '')) return 'TURNSTILE';
                 if (gate && activeGate(document, gate, ready)) return 'GATE';
-                if ($status >= 200 && $status < 300 && ready && !document.querySelector(ready)) return 'LOADING';
+                if ($status >= 200 && $status < 300 && ready && !hasReady) return 'LOADING';
             } catch { return 'CONFIG'; }
             const bytes = new TextEncoder().encode(html);
             if (bytes.length > 16777216) return 'LIMIT';
@@ -875,10 +959,13 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 pending()
                 return@evaluateJavascript
             }
-            if (payload == "CONFIRM") {
+            if (payload == "CONFIRM" || payload == "TURNSTILE") {
                 AndroidSources.observer?.invoke(entry.source, AndroidSources.Event.CHALLENGE)
                 // Only observe the document already loading. Never submit or replay an action here.
-                if (visibleTime() < until) { pending(); return@evaluateJavascript }
+                val now = visibleTime()
+                val firstSeen = if (payload == "TURNSTILE" && turnstileSince == 0L) now else turnstileSince
+                val waitLimit = if (payload == "TURNSTILE") minOf(until, firstSeen + 10_000L) else until
+                if (now < waitLimit) { pending(turnstileAt = firstSeen); return@evaluateJavascript }
                 entry.ready = false
                 entry.documentConsumed = true
                 requireConfirmation(input, result, status)
@@ -887,10 +974,11 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
             if (payload == "GATE") {
                 val allowConfirmation = input.optBoolean("allowConfirmation", true)
                 val autoConf = conf?.takeIf { it.optJSONObject("auto") != null }
-                if (allowConfirmation && autoConf != null) {
+                val remaining = requestDeadline - visibleTime() - 2_000L
+                if (allowConfirmation && autoConf != null && remaining >= 4_000L) {
                     AndroidSources.observer?.invoke(entry.source, AndroidSources.Event.CONFIRM)
                     val isMultiStage = autoConf.optJSONObject("auto")?.optJSONObject("questionnaire") != null
-                    val budget = (until - visibleTime()).coerceIn(8_000L, if (isMultiStage) 24_000L else 18_000L)
+                    val budget = remaining.coerceAtMost(if (isMultiStage) 24_000L else 18_000L)
                     runDeclarativeConfirmation(
                         entry.view,
                         currentUrl,
@@ -907,7 +995,9 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                             if (confirmed) {
                                 AndroidSources.observer?.invoke(entry.source, AndroidSources.Event.READY)
                                 entry.documentConsumed = true
-                                fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = input.optBoolean("allowChallenge", true))
+                                fetch(entry, input, domains, result, allowConfirmation = false,
+                                    allowChallenge = input.optBoolean("allowChallenge", true),
+                                    requestDeadline = requestDeadline)
                             } else {
                                 entry.ready = false
                                 entry.documentConsumed = true
@@ -941,7 +1031,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 // 首次顶层导航可能遇到瞬态 403/503 或仅靠响应头标记的挑战；复用同源文档执行一次 fetch 以读取响应头并尝试合法恢复。
                 entry.documentConsumed = true
                 fetch(entry, input, domains, result, input.optBoolean("allowConfirmation", true),
-                    input.optBoolean("allowChallenge", true), initialRecovery = true)
+                    input.optBoolean("allowChallenge", true), initialRecovery = true, requestDeadline = requestDeadline)
                 return@evaluateJavascript
             }
             if (status in 200..299 && stableGeneration != generation) {
@@ -965,6 +1055,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
         allowConfirmation: Boolean,
         allowChallenge: Boolean = true,
         initialRecovery: Boolean = false,
+        requestDeadline: Long = visibleTime() + 35_000L,
     ) {
         val token = UUID.randomUUID().toString()
         val credentials = input.optString("credentials", "include").let {
@@ -996,15 +1087,32 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                     AndroidSources.observer?.invoke(entry.source, AndroidSources.Event.CHALLENGE)
                     val target = input.optString("url")
                     val targetUri = runCatching { Uri.parse(target) }.getOrNull()
+                    val readySel = input.optJSONObject("confirmation")?.optString("readySelector").orEmpty()
+                    val isEmbedded = obj.optBoolean("_embeddedTurnstile")
+                    val remaining = requestDeadline - visibleTime() - 2_500L
                     if (targetUri != null && targetUri.scheme.equals("https", true) && allowedHost(targetUri.host.orEmpty(), domains)) {
+                        if (remaining < 3_000L) {
+                            entry.ready = false
+                            entry.documentConsumed = true
+                            requireConfirmation(input, result, obj.optInt("status", 403))
+                            return@handleResponse
+                        }
                         val task = PageTask(domains, result, {
-                            val deadline = SystemClock.elapsedRealtime() + 22_000L
+                            val cap = if (isEmbedded) 10_000L else 22_000L
+                            val challengeDeadline = minOf(visibleTime() + cap, requestDeadline - 2_500L)
+                            var awaitingChallenge = true
                             var stableSince = 0L
                             var stableGeneration = -1L
                             fun poll() {
                                 if (closed || result.isDone) return
-                                if (SystemClock.elapsedRealtime() >= deadline) {
-                                    fetch(entry, input, domains, result, allowConfirmation, allowChallenge = false)
+                                if (visibleTime() >= challengeDeadline) {
+                                    if (awaitingChallenge) {
+                                        entry.ready = false
+                                        entry.documentConsumed = true
+                                        requireConfirmation(input, result, entry.documentStatus)
+                                    } else {
+                                        fetch(entry, input, domains, result, allowConfirmation, allowChallenge = false, requestDeadline = requestDeadline)
+                                    }
                                     return
                                 }
                                 val generation = entry.generation
@@ -1012,20 +1120,25 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                                   $firewallCheck
                                   const html = document.documentElement?.outerHTML || '';
                                   if (firewallBlocked(${entry.documentStatus}, html)) return 403;
+                                  const ready = ${JSONObject.quote(readySel)};
                                   const challenge = /(?:window\.)?_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']/i.test(html) ||
-                                    verificationTitle(document.title, html);
-                                  return document.readyState === 'complete' && html.length > 0 && !challenge;
+                                    verificationTitle(document.title, html) || embeddedTurnstile(document, html, ready);
+                                  if (challenge) return 'confirm';
+                                  return document.readyState === 'complete' && html.length > 0;
                                 })()""") { value ->
                                     if (closed || result.isDone) return@evaluateJavascript
                                     if (value == "403" && generation == entry.generation) {
                                         completeBlocked(input, result)
                                         return@evaluateJavascript
                                     }
+                                    if (generation == entry.generation) {
+                                        awaitingChallenge = value == "\"confirm\""
+                                    }
                                     if (value == "true" && generation == entry.generation) {
                                         if (stableGeneration != generation) { stableSince = 0L; stableGeneration = generation }
                                         if (stableSince == 0L) stableSince = SystemClock.elapsedRealtime()
                                         if (SystemClock.elapsedRealtime() - stableSince >= 500) {
-                                            fetch(entry, input, domains, result, allowConfirmation, allowChallenge = false)
+                                            fetch(entry, input, domains, result, allowConfirmation, allowChallenge = false, requestDeadline = requestDeadline)
                                             return@evaluateJavascript
                                         }
                                     } else stableSince = 0L
@@ -1044,19 +1157,39 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 } else if (obj != null && obj.optBoolean("_needsConfirmation") && confirmation != null) {
                     val gateUrl = obj.optString("url")
                     val gateUri = runCatching { Uri.parse(gateUrl) }.getOrNull()
+                    val remaining = requestDeadline - visibleTime() - 2_000L
+                    if (remaining < 4_000L) {
+                        entry.ready = false
+                        entry.documentConsumed = true
+                        result.complete(JSONObject().put("status", obj.optInt("status", 200))
+                            .put("url", gateUrl).put("headers", JSONObject().put("content-type", "text/html"))
+                            .put("bodyBase64", "").put("confirmationRequired", true).toString())
+                        return@handleResponse
+                    }
                     if (gateUri != null && gateUri.scheme.equals("https", true) && allowedHost(gateUri.host.orEmpty(), domains)) {
                         val confirmTask = PageTask(
                             domains,
                             result,
                             {
+                                val left = requestDeadline - visibleTime() - 2_000L
+                                if (left < 4_000L) {
+                                    entry.ready = false
+                                    entry.documentConsumed = true
+                                    result.complete(JSONObject().put("status", obj.optInt("status", 200))
+                                        .put("url", gateUrl).put("headers", JSONObject().put("content-type", "text/html"))
+                                        .put("bodyBase64", "").put("confirmationRequired", true).toString())
+                                    return@PageTask
+                                }
                                 AndroidSources.observer?.invoke(entry.source, AndroidSources.Event.CONFIRM)
+                                val isMultiStage = confirmation.optJSONObject("auto")?.optJSONObject("questionnaire") != null
+                                val budget = left.coerceAtMost(if (isMultiStage) 24_000L else 18_000L)
                                 runDeclarativeConfirmation(
                                     entry.view,
                                     gateUrl,
                                     confirmation,
                                     handler,
                                     { closed || result.isDone || entries[entry.key] !== entry },
-                                    timeoutMs = 15_000L,
+                                    timeoutMs = budget,
                                     documentGeneration = {
                                         entry.generation.takeIf { entry.ready && !entry.refreshing && entry.documentStatus in 200..299 }
                                     },
@@ -1065,7 +1198,8 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                                     if (!closed && !result.isDone) {
                                         if (confirmed) {
                                             AndroidSources.observer?.invoke(entry.source, AndroidSources.Event.READY)
-                                            fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = allowChallenge)
+                                            fetch(entry, input, domains, result, allowConfirmation = false,
+                                                allowChallenge = allowChallenge, requestDeadline = requestDeadline)
                                         } else {
                                             entry.ready = false
                                             entry.documentConsumed = true
@@ -1076,7 +1210,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                                     }
                                 }
                             },
-                            { _ -> if (!closed && !result.isDone) fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = allowChallenge) },
+                            { _ -> if (!closed && !result.isDone) fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = allowChallenge, requestDeadline = requestDeadline) },
                         )
                         val currentUrl = entry.view.url.orEmpty()
                         if (entry.ready && currentUrl == gateUrl) {
@@ -1085,7 +1219,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                             navigateForTask(entry, gateUrl, confirmTask)
                         }
                     } else {
-                        fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = allowChallenge)
+                        fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = allowChallenge, requestDeadline = requestDeadline)
                     }
                 } else if (obj != null && obj.has("status")) {
                     if ((!allowChallenge && input.optBoolean("allowChallenge", true)) ||
@@ -1178,11 +1312,18 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                   }
                   const isHtml = ctype.includes('text/html');
                   const title = isHtml && /<title[^>]*>([^<]*)<\/title>/i.exec(html)?.[1];
+                  let parsedDoc = null;
+                  const maybeTurnstile = isHtml && /challenges\.cloudflare\.com\/turnstile|\bcf-turnstile\b|name\s*=\s*["']cf-turnstile-response["']/i.test(html);
+                  if (isHtml && bytes.length <= 2097152 && (gateSelector || maybeTurnstile)) {
+                    parsedDoc = new DOMParser().parseFromString(decoder.decode(bytes), 'text/html');
+                  }
+                  const turnstile = !!(maybeTurnstile && embeddedTurnstile(parsedDoc, html, p.readySelector));
                   const marked = r.headers.get('cf-mitigated') === 'challenge' ||
-                    (isHtml && /_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']/i.test(html));
+                    (isHtml && /_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']/i.test(html)) ||
+                    turnstile;
                   if (${if (allowChallenge && input.optString("method", "GET") == "GET") "true" else "false"} &&
                       marked) {
-                    bridge.finish(token, JSON.stringify({_needsChallenge:true}));
+                    bridge.finish(token, JSON.stringify({_needsChallenge:true, _embeddedTurnstile:turnstile, status:r.status}));
                     return;
                   }
                   if ((title && verificationTitle(title, html)) || marked) {
@@ -1190,14 +1331,13 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                     return;
                   }
                   let hiddenGate = false;
-                  if (gateSelector && isHtml && bytes.length <= 2097152) {
-                    const doc = new DOMParser().parseFromString(decoder.decode(bytes), 'text/html');
+                  if (gateSelector && parsedDoc) {
                     try {
-                      if (activeGate(doc, gateSelector, p.readySelector)) {
+                      if (activeGate(parsedDoc, gateSelector, p.readySelector)) {
                         bridge.finish(token, JSON.stringify({_needsConfirmation:true, url:r.url, status:r.status}));
                         return;
                       }
-                      hiddenGate = !!doc.querySelector(gateSelector);
+                      hiddenGate = !!parsedDoc.querySelector(gateSelector);
                     } catch {
                       bridge.finish(token, JSON.stringify({error:'CONFIG'}));
                       return;
@@ -1235,6 +1375,8 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
             pendingTasks.clear()
             pending.values.forEach { it.complete("{\"error\":\"CANCELLED\"}") }
             pending.clear()
+            admission.forEach { it.result.complete("{\"error\":\"CANCELLED\"}") }
+            admission.clear()
             entries.values.toList().forEach(::destroyEntry)
             entries.clear()
         }

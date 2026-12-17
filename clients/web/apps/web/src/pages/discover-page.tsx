@@ -1,9 +1,9 @@
-import { useContext, useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { EmptyState, StatusMessage, confirmAction, showToast } from '@hentai-park/design-system';
 import { api, historyScopeKey, type ApiWork, type Source } from '../api.js';
 import { SourceCatalog, navigateClick } from '../app/app-context.js';
 import { FeatureIcon, categoryInScope, categoryLabels, domainHref, domainOrder } from '../browse-ui.js';
-import { clearBrowseSessions } from '../browse-session-cache.js';
+import { refreshBrowseSessions } from '../browse-session-cache.js';
 import { clearCoverImages } from '../cover-image.js';
 import { HomeSourcePicker, useHomePreferences } from '../home-preferences.js';
 import { siteResponseTimes } from '../site-speed.js';
@@ -163,12 +163,20 @@ export function DiscoverPage({
     const track = continueTrack.current;
     if (!track) return;
     const card = track.querySelector<HTMLElement>('.work-card, .continue-card');
-    const update = () => {
-      setHistoryEdges({
-        start: Math.abs(track.scrollLeft) < 2,
-        end: Math.abs(track.scrollLeft) + track.clientWidth >= track.scrollWidth - 2,
-        scrollable: track.scrollWidth > track.clientWidth + 2,
-      });
+    let rafId: number | undefined;
+    const updateEdges = () => {
+      rafId = undefined;
+      const nextStart = Math.abs(track.scrollLeft) < 2;
+      const nextEnd = Math.abs(track.scrollLeft) + track.clientWidth >= track.scrollWidth - 2;
+      const nextScrollable = track.scrollWidth > track.clientWidth + 2;
+      setHistoryEdges((prev) =>
+        prev.start === nextStart && prev.end === nextEnd && prev.scrollable === nextScrollable
+          ? prev
+          : { start: nextStart, end: nextEnd, scrollable: nextScrollable },
+      );
+    };
+    const updateLayout = () => {
+      updateEdges();
       if (card && track.parentElement) {
         const bounds = card.getBoundingClientRect();
         track.parentElement.style.setProperty(
@@ -177,51 +185,71 @@ export function DiscoverPage({
         );
       }
     };
-    const observer = new ResizeObserver(update);
+    const onScroll = () => {
+      if (rafId === undefined) rafId = requestAnimationFrame(updateEdges);
+    };
+    const observer = new ResizeObserver(updateLayout);
     observer.observe(track);
     if (card) observer.observe(card);
-    track.addEventListener('scroll', update, { passive: true });
-    update();
+    track.addEventListener('scroll', onScroll, { passive: true });
+    updateLayout();
     return () => {
+      if (rafId !== undefined) cancelAnimationFrame(rafId);
       observer.disconnect();
-      track.removeEventListener('scroll', update);
+      track.removeEventListener('scroll', onScroll);
     };
   }, [visibleHistory.length, sitesOnly]);
 
-  const sourcePositions = new Map(homePreferences.order.map((source, index) => [source, index]));
-  const responseTimes = siteResponseTimes();
-  const baselinePositions = new Map(
-    (sources.data ?? knownSources).map((source, index) => [source.source, source.defaultOrder ?? index]),
-  );
-  const enabled = (sources.data ?? knownSources)
-    .filter((item) => item.installed !== false && item.enabled)
-    .sort(
-      (a, b) =>
-        (responseTimes?.get(a.source) ?? Number.MAX_SAFE_INTEGER) -
-          (responseTimes?.get(b.source) ?? Number.MAX_SAFE_INTEGER) ||
-        (sourcePositions.get(a.source) ?? Number.MAX_SAFE_INTEGER) -
-          (sourcePositions.get(b.source) ?? Number.MAX_SAFE_INTEGER) ||
-        (baselinePositions.get(a.source) ?? Number.MAX_SAFE_INTEGER) -
-          (baselinePositions.get(b.source) ?? Number.MAX_SAFE_INTEGER),
+  const rawSources = sources.data ?? knownSources;
+  const enabled = useMemo(() => {
+    const sourcePositions = new Map(homePreferences.order.map((source, index) => [source, index]));
+    const responseTimes = siteResponseTimes();
+    const baselinePositions = new Map(
+      rawSources.map((source, index) => [source.source, source.defaultOrder ?? index]),
     );
-  const selectedSources = enabled.filter((item) => scopeCategories.includes(String(item.manifest?.category ?? 'other')));
-  const metadataSources = enabled.filter((item) => {
-    const manifest = item.manifest ?? {};
-    const cap = manifest.capabilities as Record<string, unknown> | undefined;
-    return (
-      (manifest.metadataOnly === true || (manifest.rankingOnly === true && cap?.metadataDetail === true)) &&
-      (scopeCategories.includes(String(manifest.category)) ||
-        (Array.isArray(manifest.rankings) &&
-          manifest.rankings.some((board: { category?: string }) => scopeCategories.includes(board.category ?? ''))))
-    );
-  });
-  const utilitySources = selectedSources.filter(
-    (item) => item.manifest?.rankingOnly === true || item.manifest?.reverseSearchOnly === true,
+    return rawSources
+      .filter((item) => item.installed !== false && item.enabled)
+      .sort(
+        (a, b) =>
+          (responseTimes?.get(a.source) ?? Number.MAX_SAFE_INTEGER) -
+            (responseTimes?.get(b.source) ?? Number.MAX_SAFE_INTEGER) ||
+          (sourcePositions.get(a.source) ?? Number.MAX_SAFE_INTEGER) -
+            (sourcePositions.get(b.source) ?? Number.MAX_SAFE_INTEGER) ||
+          (baselinePositions.get(a.source) ?? Number.MAX_SAFE_INTEGER) -
+            (baselinePositions.get(b.source) ?? Number.MAX_SAFE_INTEGER),
+      );
+  }, [rawSources, homePreferences.order]);
+  const scopeCategorySet = useMemo(() => new Set(scopeCategories), [scopeCategories]);
+  const selectedSources = useMemo(
+    () => enabled.filter((item) => scopeCategorySet.has(String(item.manifest?.category ?? 'other'))),
+    [enabled, scopeCategorySet],
   );
-  const searchable = selectedSources.filter((item) => {
-    const cap = item.manifest?.capabilities as Record<string, unknown> | undefined;
-    return !item.manifest?.metadataOnly && cap?.search === true;
-  });
+  const metadataSources = useMemo(
+    () =>
+      enabled.filter((item) => {
+        const manifest = item.manifest ?? {};
+        const cap = manifest.capabilities as Record<string, unknown> | undefined;
+        return (
+          (manifest.metadataOnly === true || (manifest.rankingOnly === true && cap?.metadataDetail === true)) &&
+          (scopeCategorySet.has(String(manifest.category)) ||
+            (Array.isArray(manifest.rankings) &&
+              manifest.rankings.some((board: { category?: string }) => scopeCategorySet.has(board.category ?? ''))))
+        );
+      }),
+    [enabled, scopeCategorySet],
+  );
+  const utilitySources = useMemo(
+    () => selectedSources.filter((item) => item.manifest?.rankingOnly === true || item.manifest?.reverseSearchOnly === true),
+    [selectedSources],
+  );
+  const searchable = useMemo(
+    () =>
+      selectedSources.filter((item) => {
+        const cap = item.manifest?.capabilities as Record<string, unknown> | undefined;
+        return !item.manifest?.metadataOnly && cap?.search === true;
+      }),
+    [selectedSources],
+  );
 
   const search = (query: string) => {
     const next = new URLSearchParams({ q: query });
@@ -236,11 +264,10 @@ export function DiscoverPage({
     if (refreshing || !prefs.ready || prefs.settings.dataSavingMode !== 'off') return;
     setRefreshing(true);
     try {
-      const result = await api.discovery({ categories: scope, refresh: true });
-      clearBrowseSessions();
       clearCoverImages();
+      const partial = await refreshBrowseSessions();
       setRetries((v) => v + 1);
-      if (result.sources.some(source => source.status === 'error')) showToast(t('部分站点暂不可用'), 'danger');
+      if (partial) showToast(t('部分站点暂不可用'), 'danger');
       else showToast(t('已刷新推荐内容'), 'success');
     } catch (error) {
       showToast(errorMessage(error), 'danger');
@@ -597,7 +624,7 @@ export function DiscoverPage({
                 visible
                 directory
                 navigate={navigate}
-                renderItem={(work) => <WorkCard work={work} navigate={navigate} cacheScope="cards" />}
+                renderItem={(work,aspect) => <WorkCard work={work} coverAspect={aspect} navigate={navigate} cacheScope="cards" />}
               />
             ))}
           </nav>
@@ -615,7 +642,7 @@ export function DiscoverPage({
                 visible
                 directory
                 navigate={navigate}
-                renderItem={(work) => <WorkCard work={work} navigate={navigate} cacheScope="cards" />}
+                renderItem={(work,aspect) => <WorkCard work={work} coverAspect={aspect} navigate={navigate} cacheScope="cards" />}
               />
             ))}
           </nav>
@@ -674,7 +701,7 @@ export function DiscoverPage({
             <div id={'domain-sources-' + value}>
               {domainSources.map((item, index) => (
                 <HomeSource
-                  key={JSON.stringify([item.source, item.updatedAt, item.manifest, retries, sitesOnly])}
+                  key={JSON.stringify([item.source, item.updatedAt, item.manifest, sitesOnly])}
                   source={item}
                   visible={!homePreferences.loading && (open || index === 0)}
                   directory={sitesOnly}
@@ -682,7 +709,7 @@ export function DiscoverPage({
                   saving={homePreferences.saving}
                   onToggleHidden={() => void homePreferences.toggleHidden(item.source).catch(() => undefined)}
                   navigate={navigate}
-                  renderItem={(work) => <WorkCard work={work} navigate={navigate} cacheScope="cards" />}
+                  renderItem={(work,aspect) => <WorkCard work={work} coverAspect={aspect} navigate={navigate} cacheScope="cards" />}
                 />
               ))}
             </div>

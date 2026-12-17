@@ -1,4 +1,7 @@
 {
+  "全选": "Select all",
+  "取消全选": "Deselect all",
+  "已选 {count}": "{count} selected",
   "去验证": "Verify",
   "完成并重试": "Finish and retry",
   "原站验证页面": "Site verification page",
@@ -2122,5 +2125,17 @@
   "移除任务（保留文件）": "Remove task (keep file)",
   "解压密码": "Archive password",
   "重新下载": "Download again",
-  "链接 {number}": "Link {number}"
+  "链接 {number}": "Link {number}",
+  "撤销": "Undo",
+  "仅视频": "Video only",
+  "带信息": "Show info",
+  "继续加载": "Load more",
+  "批量选择": "Select multiple",
+  "清除筛选": "Clear filters",
+  "正在缓冲…": "Buffering…",
+  "范围筛选": "Scope filter",
+  "静音": "Mute",
+  "取消静音": "Unmute",
+  "本地离线": "Offline",
+  "本地离线文件不可用，已自动切换在线源": "Local offline files are unavailable; switched to online source automatically"
 }

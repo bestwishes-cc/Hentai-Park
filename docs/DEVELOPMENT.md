@@ -136,6 +136,10 @@ Android、Apple 通过共享核心按调用创建和关闭 QuickJS 实例，所�
 
 ## 检查与验证
 
+合入 `main` 的 PR 只能修改已有站点插件。可以更新脚本内容、版本和描述，也可以调整清单顺序。禁止增删、移动或重命名 `assets/sources/` 下的脚本，清单中的插件 `key` 和对应的 `file` 必须保持不变。新增站点请提交「新站点接入请求」Issue。
+
+工作流从 `main` 读取检查脚本，将插件检查和提交署名检查一起报告到必过项 `Human attribution policy`。本地可运行 `node tools/check_pr_sources.mjs $(git rev-parse origin/main) $(git rev-parse HEAD)` 检查从共同祖先到当前提交的净变化。
+
 在仓库根目录运行 `.\tools\check.ps1`，检查八语言文案和官方插件清单。各平台编译与实际运行通过自己的入口验收。修改公共契约 `assets/public-contract.json` 后，运行 `pnpm --dir clients/web run contract:generate` 并同步对应平台的生成定义。
 
 - 所有测试、复现脚本、夹具和测试产物统一放在仓库根目录的 `test/`，由 `.gitignore` 排除。
@@ -264,6 +268,7 @@ GitHub Release 正文就是应用内更新对话框的内容，由各平台更�
 
 - `release.yml` 在 `codex/release-*` 候选分支推送后构建全平台。可以在默认分支手动选择 `build`。候选运行生成 Android 三个 ABI 的正式签名 APK、Apple IPA 与通用 macOS ZIP、Windows 两种架构的安装程序与便携包、Linux amd64 的 deb 和摘要，并检查 Web 双架构镜像构建。
 - 将通过验收的同一提交放到默认分支并创建版本标签，再在标签上执行 `publish`。填写构建运行号和三个已验 APK 摘要。流程核对提交、工件、包名、版本码、ABI 和证书，用两个原生架构的运行器构建并合并 Web 镜像，随后把原工件附到同一 GitHub Release。发布工作流也可在默认分支运行，此时填写已签收的标签以定位原工件。
+- 发布体验版时，在 `publish` 阶段勾选 `prerelease`。新建的 GitHub Release 会标记为 Pre-release，Web 镜像只推送版本号和提交标签，保留稳定版的 `latest`。
 - `pubspec.yaml` 保存原生应用版本和构建号，`clients/web/package.json` 保存 Web 版本。联合发布时，两处版本必须与 `vX.Y.Z` 标签一致。发布说明写在 `docs/RELEASE_NOTES.md`。
 
 | 设置 | 用途 |

@@ -1,10 +1,17 @@
+@layer components {
 .media-surface { position: relative; width: 100%; aspect-ratio: var(--media-ratio, 16 / 9); margin-inline: auto; background: #080b10; color: #fff; isolation: isolate; overflow: hidden; border-radius: 12px; display:grid; place-items:center; }
-.media-picture { width: 100%; height:100%; display:grid; place-items:center; }
+.media-picture { width: 100%; height:100%; display:grid; place-items:center; min-height: 0; }
 .short-video-stage .media-surface[data-native="false"] .media-picture { touch-action: pan-y pinch-zoom; }
-.media-surface .media-picture video { display: block; width: 100%; height: 100%; max-height: none; aspect-ratio: var(--media-ratio,auto); object-fit: contain; }
-.media-surface[data-portrait='true'] { max-width: none; }
+.media-surface .media-picture video { display: block; width: 100%; height: 100%; max-height: 100%; object-fit: contain; }
+.media-surface[data-portrait='true'] { max-height: 82dvh; width: auto; max-width: min(100%, 540px); }
+.media-surface[data-portrait='true']:fullscreen { max-height: 100dvh; width: 100%; max-width: none; }
 .media-surface:fullscreen { max-width: none; border-radius: 0; display: grid; align-items: center; }
 .media-surface:fullscreen .media-picture video { max-height: 100dvh; }
+.media-buffering { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; z-index: 2; }
+.media-buffering .inline-spinner { width: 38px; height: 38px; border-width: 3px; border-color: rgb(255 255 255 / 28%); border-top-color: #fff; }
+.media-live-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 12px; }
+.media-live-dot { width: 8px; height: 8px; border-radius: 50%; background: #ff4d6d; display: inline-block; }
+.media-mute { display: inline-grid; place-items: center; min-width: 36px !important; min-height: 36px !important; padding: 6px !important; }
 .media-control-layer { position: absolute; inset: auto 0 0; padding: 32px 16px max(12px,env(safe-area-inset-bottom)); background: linear-gradient(transparent,rgb(0 0 0 / 85%)); transition: opacity 160ms ease-out; }
 .media-surface[data-controls-visible='false'] .media-control-layer { opacity: 0; pointer-events: none; }
 .media-surface:has(:focus-visible) .media-control-layer { opacity: 1; pointer-events: auto; }
@@ -46,7 +53,26 @@
 .media-surface-audio .media-volume { grid-column: 1 / 4; grid-row: 2; margin: 0; justify-self: start; }
 .media-surface-audio .media-actions > button[aria-expanded] { grid-column: 4 / 6; grid-row: 2; justify-self: end; }
 .media-surface-audio .media-settings { inset: 8px 8px 8px auto; max-height: none; z-index: 2; }
+.media-compact-icon, .media-settings > .media-volume { display: none; }
 @media (max-width: 599px) {
+ .media-surface:not(.media-surface-audio) {
+  .media-control-layer {
+   display: flex;
+   align-items: center;
+   gap: 2px;
+   padding: 16px 4px 4px;
+  }
+  &:fullscreen .media-control-layer { padding-bottom: max(4px,env(safe-area-inset-bottom)); }
+  .media-progress { flex: 1; min-width: 0; flex-direction: column; gap: 0; }
+  .media-progress input { flex: none; width: 100%; min-height: 32px; height: 32px; margin: 0; padding: 0; }
+  .media-actions { display: contents; }
+  .media-actions button { display: grid; place-items: center; width: 44px; height: 44px; padding: 0; }
+  .media-play { order: -1; }
+  .media-actions button > span, .media-actions .media-volume { display: none; }
+  .media-compact-icon { display: block; }
+  .media-settings > .media-volume { display: flex; }
+  .media-settings .media-volume input { flex: 1; min-width: 0; }
+ }
  .media-control-layer { padding-inline: 8px; } .media-volume input { width: 44px; } .media-actions { gap: 2px; } .media-surface { border-radius: 0; } .media-surface-audio { padding: 20px; }
  .media-settings,.media-surface-audio .media-settings { position: fixed; inset: auto 12px max(12px,env(safe-area-inset-bottom)); width: auto; max-height: min(70dvh,520px); z-index: 60; }
  .media-surface-audio .media-actions { gap: 12px; }
@@ -55,3 +81,4 @@
 
 .media-surface-audio[data-native="true"] .media-picture { height: auto; overflow: visible; }
 .media-surface-audio[data-native="true"] audio { width: 100%; }
+}

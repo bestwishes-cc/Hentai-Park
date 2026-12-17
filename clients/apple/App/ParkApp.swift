@@ -297,11 +297,7 @@ struct ParkApp: App {
         Group {
             if let settings = access.privacy {
                 if settings.adultConfirmed != true {
-                    VStack {
-                        Text(access.tr("这里的内容来自第三方站点，可能包含成人内容。继续前请确认：你已年满 18 周岁（或所在地区的法定成年年龄），并且在你所在的地区浏览此类内容是合法的。"))
-                        Button(access.tr("我已成年，继续")) { Task { await access.load(confirmAge: true) } }.disabled(access.busy)
-                        if access.failed { Text(access.tr("保存失败，请重试")) }
-                    }.padding()
+                    AppleOnboardingPanel(access: access, confirmingAge: true)
                 } else if access.locked {
                     VStack {
                         Text(access.tr("HentaiPark 已锁定"))
@@ -520,7 +516,7 @@ private enum LibraryDestination {
                     VStack(alignment: .leading) {
                         if geometry.size.width < (textSize.isAccessibilityCategory ? 1280 : 1000) { sectionPicker }
                         section(group)
-                    }.frame(width: min(360, geometry.size.width * 0.36))
+                    }.frame(minWidth: 420, maxWidth: min(520, geometry.size.width * 0.44))
                     Divider()
                     detail(showBack: true).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -1964,6 +1960,16 @@ private struct HomeRefresh: ViewModifier {
     @State private var retry = 0
     @State private var manualRetry = false
     @State private var loading = true
+    @State private var loadingMore = false
+    @State private var hasNext = false
+    @State private var cursor: String?
+    @State private var pageNumber = 1
+    @State private var appendRevision = 0
+    @State private var loadedRevision: Int?
+    @State private var seenIDs = Set<String>()
+    @State private var emptyPages = 0
+    @State private var paused = false
+    @State private var cursorHistory = Set<String>()
     @Environment(\.sizeCategory) private var textSize
 
     private var placeholder: String {
@@ -1992,22 +1998,61 @@ private struct HomeRefresh: ViewModifier {
                             }.frame(width: textSize.isAccessibilityCategory ? 188 : 108)
                         }.buttonStyle(.plain).disabled(!site.detail)
                     }
+                    // Keep the continuation trigger at the end of the horizontal
+                    // shelf.  An onAppear outside this scroll view fires while the
+                    // shelf is merely mounted and can request every page at once.
+                    if !failed {
+                        ParkAutoLoadFooter(hasNext: hasNext, loading: loadingMore, paused: paused,
+                                           error: nil, totalLoaded: works.count, tr: tr) {
+                            guard hasNext, !loadingMore else { return }
+                            appendRevision += 1
+                        }
+                        .frame(width: 132)
+                    }
                 }
             }
             if failed {
                 Text(tr("加载失败"))
                 Button(tr("重试")) {
                     manualRetry = true
+                    appendRevision = 0
                     retry += 1
                 }
             }
-        }.task(id: "\(revision)/\(retry)") {
-            failed = false
-            loading = true
-            defer { if !Task.isCancelled { loading = false } }
+        }.task(id: "\(revision)/\(retry)/\(appendRevision)") {
+            let append = appendRevision > 0 && loadedRevision == revision
+            let identity = "\(site.key)|\(site.entryFeed?.key ?? "")|\(locale)"
+            if incognito { HomePreviewCache.clear(site: site.key) }
+            if append {
+                guard hasNext, !loadingMore else { return }
+                loadingMore = true
+            } else {
+                failed = false
+                loading = true
+                if !incognito, let cached = HomePreviewCache.load(site: site.key, identity: identity) {
+                    works = cached
+                    seenIDs = Set(cached.map(\.id))
+                } else {
+                    works = []
+                    seenIDs.removeAll()
+                }
+                loadedRevision = revision
+                pageNumber = 1
+                cursor = nil
+                hasNext = false
+                paused = false
+                emptyPages = 0
+                cursorHistory.removeAll()
+            }
+            defer {
+                if !Task.isCancelled {
+                    loading = false
+                    loadingMore = false
+                }
+            }
             do {
                 func fetch(_ ticket: ManualRead?) async throws -> SiteWorkPage {
-                    try await session.sitePage(library, site: site, keyword: "", page: 1, cursor: nil, confirmation: ticket)
+                    try await session.sitePage(library, site: site, keyword: "", page: append ? pageNumber + 1 : 1, cursor: append ? cursor : nil, confirmation: ticket)
                 }
                 // Automatic previews should not open verification sheets while scrolling.
                 let page: SiteWorkPage
@@ -2018,8 +2063,36 @@ private struct HomeRefresh: ViewModifier {
                     page = try await fetch(nil)
                 }
                 try Task.checkCancellation()
-                works = Array(page.items.prefix(6))
-            } catch { if !Task.isCancelled { failed = true } }
+                let incoming = (page.items + page.sections.flatMap(\.items))
+                    .filter { seenIDs.insert($0.id).inserted }
+                if append {
+                    works.append(contentsOf: incoming)
+                    pageNumber += 1
+                } else {
+                    seenIDs.removeAll()
+                    seenIDs.formUnion(incoming.map(\.id))
+                    if !incoming.isEmpty { works = incoming }
+                    pageNumber = 1
+                }
+                if let nextCursor = page.cursor, cursorHistory.contains(nextCursor) {
+                    paused = true
+                    hasNext = false
+                } else {
+                    if let nextCursor = page.cursor { cursorHistory.insert(nextCursor) }
+                    emptyPages = incoming.isEmpty ? emptyPages + 1 : 0
+                    paused = emptyPages >= 3
+                    cursor = page.cursor
+                    hasNext = page.hasNext && !paused
+                    if !incognito, !works.isEmpty {
+                        HomePreviewCache.save(works: Array(works.prefix(40)), site: site.key, identity: identity)
+                    }
+                }
+            } catch {
+                if !Task.isCancelled {
+                    // A safe snapshot remains readable while the refresh can be retried.
+                    failed = true
+                }
+            }
         }.siteConfirmation(prompt, tr: tr)
         .sheet(item: $selected) { work in
             SiteDetails(session: session, library: library, site: site, workId: work.id, preview: work, locale: locale,
@@ -2028,6 +2101,63 @@ private struct HomeRefresh: ViewModifier {
             .frame(minWidth: 440, minHeight: 360)
             #endif
         }
+    }
+}
+
+private struct HomePreviewCacheEntry: Codable {
+    let id: String
+    let title: String
+    let cover: String?
+    let coverAspect: Double?
+    let mediaKind: String?
+    let badge: String?
+    let badgeColor: String?
+    let uploaded: String?
+}
+
+private struct HomePreviewCacheRecord: Codable {
+    let savedAt: Date
+    let identity: String
+    let items: [HomePreviewCacheEntry]
+}
+
+private enum HomePreviewCache {
+    private static let prefix = "hentai-park.home-preview."
+
+    private static func key(_ site: String) -> String {
+        prefix + site.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
+    }
+
+    static func clear(site: String) { UserDefaults.standard.removeObject(forKey: key(site)) }
+
+    static func load(site: String, identity: String) -> [SiteWork]? {
+        guard let data = UserDefaults.standard.data(forKey: key(site)),
+              let record = try? JSONDecoder().decode(HomePreviewCacheRecord.self, from: data),
+              record.identity == identity,
+              Date().timeIntervalSince(record.savedAt) <= 15 * 60 else { return nil }
+        return record.items.prefix(40).compactMap { entry in
+            var object: [String: Any] = ["id": entry.id, "title": entry.title]
+            if let cover = entry.cover { object["cover"] = cover }
+            if let aspect = entry.coverAspect { object["coverAspect"] = aspect }
+            if let media = entry.mediaKind { object["mediaKind"] = media }
+            if let badge = entry.badge { object["badge"] = badge }
+            if let color = entry.badgeColor { object["badgeColor"] = color }
+            if let uploaded = entry.uploaded { object["uploaded"] = uploaded }
+            guard JSONSerialization.isValidJSONObject(object),
+                  let data = try? JSONSerialization.data(withJSONObject: object),
+                  let work = try? JSONDecoder().decode(SiteWork.self, from: data) else { return nil }
+            return work
+        }
+    }
+
+    static func save(works: [SiteWork], site: String, identity: String) {
+        let items = works.prefix(40).map {
+            HomePreviewCacheEntry(id: $0.id, title: $0.title, cover: $0.cover,
+                coverAspect: $0.coverAspect, mediaKind: $0.mediaKind, badge: $0.badge,
+                badgeColor: $0.badgeColor, uploaded: $0.uploaded)
+        }
+        guard let data = try? JSONEncoder().encode(HomePreviewCacheRecord(savedAt: Date(), identity: identity, items: items)) else { return }
+        UserDefaults.standard.set(data, forKey: key(site))
     }
 }
 
@@ -2488,13 +2618,6 @@ private extension Notification.Name {
     }
 }
 
-private extension Color {
-    init(parkRGB value: UInt32) {
-        self.init(.sRGB, red: Double((value >> 16) & 255) / 255,
-                  green: Double((value >> 8) & 255) / 255, blue: Double(value & 255) / 255)
-    }
-}
-
 private struct AppleSettingsForm<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
@@ -2743,66 +2866,176 @@ private struct AppleSettingsForm<Content: View>: View {
 
 @MainActor private struct AppleOnboardingPanel: View {
     @ObservedObject var access: LibraryAccess
-    @State private var categories = Set(appleCategoryOptions.map { $0.id })
+    let confirmingAge: Bool
+    @State private var choosingInterests = false
+    @State private var categories: Set<String>
+    @ScaledMetric(relativeTo: .body) private var columnWidth: CGFloat = 162
+    @ScaledMetric(relativeTo: .body) private var actionWidth: CGFloat = 360
+    private var step: Int { confirmingAge ? 1 : (choosingInterests ? 3 : 2) }
+    private var allSelected: Bool { categories.count == appleCategoryOptions.count }
+
+    init(access: LibraryAccess, confirmingAge: Bool = false) {
+        self.access = access
+        self.confirmingAge = confirmingAge
+        let all = Set(appleCategoryOptions.map(\.id))
+        let saved = all.intersection(access.privacy?.homeCategories ?? [])
+        _categories = State(initialValue: saved.isEmpty ? all : saved)
+    }
 
     private func complete(_ selected: Set<String>) {
-        Task { await access.finishOnboarding(categories: selected, secureScreen: access.privacy?.secureScreen == true,
-                                             blurCovers: access.privacy?.blurCovers == true) }
+        Task {
+            await access.finishOnboarding(categories: selected, secureScreen: access.privacy?.secureScreen == true,
+                                          blurCovers: access.privacy?.blurCovers == true)
+        }
     }
 
-    private var finish: some View {
-        Button(access.tr("完成设置")) {
-            complete(categories.count == appleCategoryOptions.count ? [] : categories)
-        }.disabled(access.busy || categories.isEmpty)
+    private func privacyToggle(_ title: String, key: String, enabled: Bool) -> some View {
+        Toggle(access.tr(title), isOn: Binding(
+            get: { enabled },
+            set: { value in Task { await access.updatePrivacy(key, enabled: value) } }
+        ))
+        .toggleStyle(.switch)
+        .frame(minHeight: 44)
     }
 
-    private var skip: some View {
-        Button(access.tr("跳过")) { complete([]) }.disabled(access.busy)
+    private func interests(width: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(access.tr("发现页会为这些分类放上书架。所有分类仍可在发现页顶部切换。"))
+                .foregroundColor(.secondary)
+            HStack(spacing: 16) {
+                Button(access.tr(allSelected ? "取消全选" : "全选")) {
+                    categories = allSelected ? [] : Set(appleCategoryOptions.map(\.id))
+                }
+                Text(access.tr("已选 {count}").replacingOccurrences(of: "{count}", with: String(categories.count)))
+                    .foregroundColor(.secondary)
+            }
+            .frame(minHeight: 44)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: min(columnWidth, max(1, width - 40))), spacing: 10)], spacing: 10) {
+                ForEach(appleCategoryOptions) { option in
+                    let selected = categories.contains(option.id)
+                    Button {
+                        if selected { categories.remove(option.id) }
+                        else { categories.insert(option.id) }
+                    } label: {
+                        Text(access.tr(option.label))
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .foregroundColor(selected ? Color.accentColor : Color.primary)
+                            .background(selected ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.1),
+                                        in: RoundedRectangle(cornerRadius: 12))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+        }
+    }
+
+    private func content(width: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            let progress = access.tr("第 {value0} 步，共 {value1} 步")
+                .replacingOccurrences(of: "{value0}", with: String(step))
+                .replacingOccurrences(of: "{value1}", with: "3")
+            ProgressView(value: Double(step), total: 3) {
+                Text(progress).font(.subheadline).foregroundColor(.secondary)
+            }
+            Text(confirmingAge ? "HentaiPark" : access.tr(choosingInterests ? "感兴趣的分类" : "隐私偏好"))
+                .font(.system(.largeTitle, design: .serif).weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+            if confirmingAge {
+                Text(access.tr("这里的内容来自第三方站点，可能包含成人内容。继续前请确认：你已年满 18 周岁（或所在地区的法定成年年龄），并且在你所在的地区浏览此类内容是合法的。"))
+                Text(access.tr("应用本身不存放内容，作品都来自你启用的站点。")).foregroundColor(.secondary)
+            } else if choosingInterests {
+                interests(width: width)
+            } else {
+                VStack(spacing: 8) {
+                    privacyToggle("模糊封面", key: "blurCovers", enabled: access.privacy?.blurCovers == true)
+                    Divider()
+                    privacyToggle("安全屏幕", key: "secureScreen", enabled: access.privacy?.secureScreen == true)
+                    Divider()
+                    privacyToggle("应用锁", key: "appLock", enabled: access.privacy?.appLock == true)
+                }
+            }
+        }
+        .frame(maxWidth: 620, alignment: .leading)
+        .padding(20)
+        .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private var primary: some View {
+        let button = Button {
+            if confirmingAge { Task { await access.load(confirmAge: true) } }
+            else if choosingInterests { complete(allSelected ? [] : categories) }
+            else { choosingInterests = true }
+        } label: {
+            Text(access.tr(confirmingAge ? "我已成年，继续" : (choosingInterests ? "完成设置" : "下一步")))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, minHeight: 32)
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(choosingInterests && categories.isEmpty)
+        #if os(macOS)
+        if choosingInterests {
+            button.keyboardShortcut(.defaultAction)
+        } else {
+            button
+        }
+        #else
+        button
+        #endif
+    }
+
+    private var secondary: some View {
+        HStack(spacing: 16) {
+            Button(access.tr("返回")) { choosingInterests = false }
+            Spacer(minLength: 0)
+            Button(access.tr("跳过")) { complete([]) }
+        }
+        .frame(minHeight: 44)
+    }
+
+    private func footer(width: CGFloat) -> some View {
+        VStack(spacing: 8) {
+            if access.failed { Text(access.tr("保存失败，请重试")).foregroundColor(.red) }
+            if choosingInterests && width < actionWidth + 40 {
+                secondary
+                primary
+            } else {
+                HStack(spacing: 16) {
+                    if choosingInterests { secondary } else { Spacer(minLength: 0) }
+                    primary.frame(maxWidth: 280)
+                }
+            }
+        }
+        .frame(maxWidth: 620)
+        .padding(.horizontal, 20).padding(.vertical, 12)
+        .frame(maxWidth: .infinity)
     }
 
     var body: some View {
-        AppleSettingsForm {
-            Text(access.tr("首次使用设置")).font(.title2)
-            Text(access.tr("选择首页内容范围，并设置隐私保护选项。之后仍可在我的页面调整。"))
-                .foregroundColor(.secondary)
-            Section(header: Text(access.tr("隐私"))) {
-                Toggle(access.tr("模糊封面"), isOn: Binding(get: { access.privacy?.blurCovers == true },
-                    set: { value in Task { await access.updatePrivacy("blurCovers", enabled: value) } }))
-                Toggle(access.tr("安全屏幕"), isOn: Binding(get: { access.privacy?.secureScreen == true },
-                    set: { value in Task { await access.updatePrivacy("secureScreen", enabled: value) } }))
-                Toggle(access.tr("应用锁"), isOn: Binding(
-                    get: { access.privacy?.appLock == true },
-                    set: { value in Task { await access.updatePrivacy("appLock", enabled: value) } }
-                ))
+        GeometryReader { geometry in
+            // Keep all actions reachable even when a short split view cannot fit the footer.
+            let short = geometry.size.height < actionWidth * 0.72
+            ScrollView {
+                content(width: geometry.size.width)
+                if short { footer(width: geometry.size.width) }
             }
-            Section(header: Text(access.tr("首页兴趣"))) {
-                ForEach(appleCategoryOptions) { option in
-                    Toggle(access.tr(option.label), isOn: Binding(
-                        get: { categories.contains(option.id) },
-                        set: { enabled in
-                            if enabled { categories.insert(option.id) }
-                            else { categories.remove(option.id) }
-                        }
-                    ))
+            .id(step)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if !short {
+                    VStack(spacing: 0) {
+                        Divider()
+                        footer(width: geometry.size.width)
+                    }.background(.regularMaterial)
                 }
             }
-            if access.failed { Text(access.tr("保存失败，请重试")) }
-            #if !os(macOS)
-            skip
-            finish
-            #endif
         }
-        #if os(macOS)
-        .safeAreaInset(edge: .bottom) {
-            VStack(spacing: 0) {
-                Divider()
-                HStack { Spacer(); skip; finish.keyboardShortcut(.defaultAction) }.padding()
-            }.background(.regularMaterial)
-        }
-        #endif
         .disabled(access.busy)
-        .onAppear {
-            if let saved = access.privacy?.homeCategories, !saved.isEmpty { categories = Set(saved) }
-        }
+        .environment(\.layoutDirection, access.locale == "ar" ? .rightToLeft : .leftToRight)
     }
 }

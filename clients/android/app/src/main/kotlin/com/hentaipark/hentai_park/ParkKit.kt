@@ -6,6 +6,12 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -13,7 +19,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -37,6 +43,34 @@ internal object ParkGap {
     val xl = 24.dp
     val xxl = 32.dp
     val page = 16.dp
+    // Centering a 24dp glyph in a 48dp touch target adds 12dp on each side.
+    val iconEdge = page - 12.dp
+}
+
+// Keep scrolling content inside the same visible gutter as stationary content.
+internal fun Modifier.pageGutter() = padding(horizontal = ParkGap.page).clipToBounds()
+
+// LazyRow's nested-scroll deltas are already projected onto the X axis.
+// Give the parent list its normal touch slop; require clearer intent only
+// for the horizontal row.
+@Composable
+internal fun ShelfRow(
+    state: LazyListState,
+    modifier: Modifier,
+    horizontalArrangement: Arrangement.Horizontal,
+    verticalAlignment: Alignment.Vertical,
+    content: LazyListScope.() -> Unit,
+) {
+    val platform = LocalViewConfiguration.current
+    val rowConfig = remember(platform) {
+        object : ViewConfiguration by platform {
+            override val touchSlop = platform.touchSlop * 1.6f
+        }
+    }
+    CompositionLocalProvider(LocalViewConfiguration provides rowConfig) {
+        LazyRow(state = state, modifier = modifier, horizontalArrangement = horizontalArrangement,
+            verticalAlignment = verticalAlignment, content = content)
+    }
 }
 
 internal object ParkRadii {
@@ -224,15 +258,12 @@ internal fun WorkCoverBox(
     live: Boolean,
     duration: String = "",
     badge: String = "",
-    overlayTitle: Boolean = false,
-    translated: Boolean = false,
     origin: CoverOrigin? = null,
-    progress: Float = 0f,
     favorite: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(if (overlayTitle) ParkRadii.tiny else ParkRadii.small)
+    val shape = RoundedCornerShape(ParkRadii.small)
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -256,43 +287,13 @@ internal fun WorkCoverBox(
             CoverPlaceholder(kind, if (live) title else null, Modifier.fillMaxSize(), subdued = true)
         }
         val marked = !live && favorite && prefs.favoriteOptions["badgeFavorite"] == true
-        if (!live && (marked || badge.isNotEmpty() || (overlayTitle && duration.isNotEmpty()))) {
+        if (!live && (marked || badge.isNotEmpty())) {
             Row(Modifier.fillMaxWidth().padding(6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (marked) FavoriteMark(prefs)
-                    if (badge.isNotEmpty()) CoverTagPill(badge)
-                }
-                if (overlayTitle && duration.isNotEmpty()) CoverTagPill(duration)
+                if (marked) FavoriteMark(prefs)
+                if (badge.isNotEmpty()) CoverTagPill(badge)
             }
         }
-        if (!live && overlayTitle) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .background(
-                        Brush.verticalGradient(
-                            0.0f to Color.Transparent,
-                            0.32f to ParkScrims.strong.copy(alpha = 0.62f),
-                            1.0f to ParkScrims.strong.copy(alpha = 0.86f),
-                        )
-                    )
-                    .padding(start = 7.dp, end = 7.dp, top = 14.dp, bottom = 5.dp),
-            ) {
-                RemoteText(
-                    original = title,
-                    active = translated,
-                    cardTitle = true,
-                    prefs = prefs,
-                    style = MaterialTheme.typography.labelMedium.copy(
-                        color = ParkScrims.onScrim,
-                        fontWeight = FontWeight.Medium,
-                    ),
-                    maxLines = 2,
-                )
-            }
-        } else if (!live && duration.isNotEmpty()) {
+        if (!live && duration.isNotEmpty()) {
             CoverTagPill(
                 text = duration,
                 modifier = Modifier
@@ -300,7 +301,6 @@ internal fun WorkCoverBox(
                     .padding(6.dp),
             )
         }
-        if (!live && progress > 0f) WorkCardProgressBar(progress, Modifier.align(Alignment.BottomCenter))
     }
 }
 
@@ -322,7 +322,7 @@ internal fun ShelfSkeletonRow(
     val shape = RoundedCornerShape(ParkRadii.small)
     LazyRow(
         userScrollEnabled = false,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = ParkGap.page),
+        modifier = Modifier.fillMaxWidth().pageGutter(),
         horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
     ) {
         items(count) {
